@@ -107,6 +107,54 @@ jobs:
       - name: Checkout Code
         uses: actions/checkout@v4
 
+      # The release is written to abbaaminu/pdf-editor-release, a *different*
+      # repository. The built-in GITHUB_TOKEN is scoped to this repository only
+      # and can never write there, so a PAT is mandatory. Fail fast (before the
+      # 10s artifact download and the whole publish step) with an actionable
+      # message instead of a cryptic 403 from the API later.
+      - name: Validate Release Token
+        env:
+          RELEASE_REPO_TOKEN: ${{ secrets.RELEASE_REPO_TOKEN }}
+        run: |
+          set -euo pipefail
+          target_repo="abbaaminu/pdf-editor-release"
+
+          if [ -z "$(printf '%s' "${RELEASE_REPO_TOKEN:-}" | tr -d '[:space:]')" ]; then
+            echo "::error title=RELEASE_REPO_TOKEN is not set::Add an Actions secret named RELEASE_REPO_TOKEN to ${GITHUB_REPOSITORY} (Settings -> Secrets and variables -> Actions) containing a PAT with 'Contents: Read and write' on ${target_repo}."
+            exit 1
+          fi
+
+          api_status=$(curl -sS -o /tmp/target-repo.json -w '%{http_code}' \
+            -H "Authorization: Bearer ${RELEASE_REPO_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            "https://api.github.com/repos/${target_repo}")
+
+          case "${api_status}" in
+            200) ;;
+            401)
+              echo "::error title=Release token rejected (401)::RELEASE_REPO_TOKEN is invalid or expired. Re-create the PAT and update the secret on ${GITHUB_REPOSITORY}."
+              exit 1
+              ;;
+            403|404)
+              echo "::error title=Release token cannot see ${target_repo} (HTTP ${api_status})::Either the repository does not exist, or the PAT has no access to it. Classic PAT needs the 'repo' scope; a fine-grained PAT needs ${target_repo} selected under 'Only select repositories' with 'Contents: Read and write' (plus SSO authorisation if the account/organisation enforces it)."
+              cat /tmp/target-repo.json
+              exit 1
+              ;;
+            *)
+              echo "::error title=Unexpected GitHub API response (HTTP ${api_status})::Could not verify ${target_repo}."
+              exit 1
+              ;;
+          esac
+
+          echo "Token authenticated as: $(curl -sS -H "Authorization: Bearer ${RELEASE_REPO_TOKEN}" https://api.github.com/user | jq -r '.login // "unknown"')"
+          echo "Permissions on ${target_repo}: $(jq -c '.permissions // {}' /tmp/target-repo.json)"
+
+          if [ "$(jq -r '.permissions.push // false' /tmp/target-repo.json)" != "true" ]; then
+            echo "::error title=Release token is read-only on ${target_repo}::The token can read the release repository but cannot create releases there. Use a classic PAT with the 'repo' scope or a fine-grained PAT with 'Contents: Read and write'."
+            exit 1
+          fi
+
       - name: Download All Artifacts
         uses: actions/download-artifact@v4
         with:
@@ -148,9 +196,14 @@ jobs:
       - name: Publish Binaries to External Release Repo
         uses: softprops/action-gh-release@v2
         with:
+          # IMPORTANT: the token must be passed through the `token` input.
+          # `action-gh-release@v2` defaults that input to ${{ github.token }} and a
+          # non-empty input always wins over the GITHUB_TOKEN *env var*, so the old
+          # `env: GITHUB_TOKEN: ...` form silently ran as the read-only Actions
+          # integration token -> 403 "Resource not accessible by integration".
+          token: ${{ secrets.RELEASE_REPO_TOKEN }}
           repository: abbaaminu/pdf-editor-release
           tag_name: ${{ github.ref_name }}
+          fail_on_unmatched_files: true
           files: |
             final-release/*
-        env:
-          GITHUB_TOKEN: ${{ secrets.RELEASE_REPO_TOKEN }}
