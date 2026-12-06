@@ -4,21 +4,19 @@ import type { Session, User } from '@supabase/supabase-js';
 import { fetchProfileProStatus, isSupabaseConfigured, signOutUser, supabase } from '../lib/supabase';
 import {
   AuthContext,
-  hasLocalProOverride,
-  LOCAL_PRO_UNLOCKED_KEY,
-  LOCAL_PRO_ACCESS_KEY,
   MAX_FREE_USES,
-  PRO_STORAGE_KEY,
-  persistProStatus,
   persistUsageCount,
   readStoredUsageCount,
+  TRIAL_USAGE_STORAGE_KEY,
 } from './auth-context';
 import type { AuthStoreValue } from './auth-context';
 
 export const AuthProvider: FC<{ children: ReactNode }> = ({ children }) => {
   const [user, setUser] = useState<User | null>(null);
   const [session, setSession] = useState<Session | null>(null);
-  const [isProUser, setIsProUser] = useState<boolean>(hasLocalProOverride);
+  // Pro state is never restored from the device: it starts locked and only the
+  // server (`profiles.is_pro`) can unlock it.
+  const [isProUser, setIsProUser] = useState<boolean>(false);
   const [isProLoading, setIsProLoading] = useState(false);
   const [usageCount, setUsageCount] = useState<number>(() => readStoredUsageCount());
 
@@ -68,13 +66,16 @@ export const AuthProvider: FC<{ children: ReactNode }> = ({ children }) => {
       try {
         const isPro = await fetchProfileProStatus(userId);
         if (disposed) return;
-        persistProStatus(isPro === true);
         setIsProUser(isPro === true);
       } catch (error) {
         if (disposed) return;
         console.error('[auth] failed to load profile status:', error);
-        persistProStatus(false);
-        setIsProUser(false);
+        // A failed *read* must never revoke an entitlement. Pro lives in
+        // Postgres — derived from paid periods and live `pro_grants` rows (promo
+        // / licence codes) — so a dropped request, an offline moment or a
+        // transient 5xx would otherwise silently downgrade a user whose grant
+        // is perfectly valid until the next focus/refresh. Only an explicit
+        // `false` answer from the server (the try branch above) downgrades.
         setIsProLoading(false);
         if (isJwtFailure(error)) void resetAuthState('profile request returned an expired or invalid JWT');
         return;
@@ -91,14 +92,9 @@ export const AuthProvider: FC<{ children: ReactNode }> = ({ children }) => {
       if (nextSession?.user) {
         await fetchProStatus(nextSession.user.id);
       } else {
-        // A signed-out user may retain only an explicit local promo override.
+        // Signed out: no entitlement at all. Pro cannot be stored on the device.
         setIsProLoading(false);
-        if (hasLocalProOverride()) {
-          setIsProUser(true);
-        } else {
-          persistProStatus(false);
-          setIsProUser(false);
-        }
+        setIsProUser(false);
       }
     };
 
@@ -127,22 +123,11 @@ export const AuthProvider: FC<{ children: ReactNode }> = ({ children }) => {
       }
     );
 
-    // Keep in-memory state in sync with external localStorage changes when no
-    // Supabase session is active, and re-query the DB when one is.
+    // Keep the in-memory trial counter in sync across tabs. Pro state is not
+    // mirrored from storage: it is only ever read from the server.
     const handleStorage = (event: StorageEvent) => {
-      if (
-        event.key === null ||
-        event.key === PRO_STORAGE_KEY ||
-        event.key === LOCAL_PRO_UNLOCKED_KEY ||
-        event.key === LOCAL_PRO_ACCESS_KEY
-      ) {
-        const currentUserId = userIdRef.current;
-        if (currentUserId) void fetchProStatus(currentUserId);
-        else if (hasLocalProOverride()) setIsProUser(true);
-        else {
-          persistProStatus(false);
-          setIsProUser(false);
-        }
+      if (event.key === null || event.key === TRIAL_USAGE_STORAGE_KEY) {
+        setUsageCount(readStoredUsageCount());
       }
     };
     window.addEventListener('storage', handleStorage);
@@ -164,11 +149,6 @@ export const AuthProvider: FC<{ children: ReactNode }> = ({ children }) => {
     };
   }, []);
 
-  const setProUser = useCallback((isPro: boolean) => {
-    setIsProUser(isPro);
-    persistProStatus(isPro);
-  }, []);
-
   const signOut = useCallback(async () => {
     try {
       await signOutUser();
@@ -183,19 +163,41 @@ export const AuthProvider: FC<{ children: ReactNode }> = ({ children }) => {
     }
   }, []);
 
-  const refreshProStatus = useCallback(async () => {
-    const currentUserId = userIdRef.current;
+  const refreshProStatus = useCallback(async (explicitUserId?: string) => {
+    const currentUserId = explicitUserId ?? userIdRef.current;
     if (!currentUserId) return false;
     try {
       const isPro = (await fetchProfileProStatus(currentUserId)) === true;
       setIsProUser(isPro);
-      persistProStatus(isPro);
       return isPro;
     } catch (error) {
       console.error('[auth] failed to refresh profile status:', error);
-      return false;
+      // Same rule as fetchProStatus: an unreachable server keeps the last known
+      // answer instead of wiping access (e.g. a promo grant) over a bad request.
+      return isProUserRef.current;
     }
   }, []);
+
+  /**
+   * Polls the server after a checkout completes: the provider webhook (Paddle or
+   * Paystack) usually lands within a second or two, but never before the browser
+   * callback. This is the only way the UI can observe an unlock, so a slow webhook
+   * simply means "still pending" instead of a bogus local entitlement.
+   */
+  const pollProStatus = useCallback(
+    async ({ attempts = 6, delayMs = 2000 }: { attempts?: number; delayMs?: number } = {}) => {
+      const total = Math.max(1, attempts);
+      for (let attempt = 1; attempt <= total; attempt += 1) {
+        const isPro = await refreshProStatus();
+        if (isPro) return true;
+        if (attempt < total) {
+          await new Promise((resolve) => window.setTimeout(resolve, delayMs));
+        }
+      }
+      return false;
+    },
+    [refreshProStatus]
+  );
 
   /**
    * Records one successful free action. Pro subscribers bypass the trial, so
@@ -236,9 +238,9 @@ export const AuthProvider: FC<{ children: ReactNode }> = ({ children }) => {
       isProUser,
       isProLoading,
       isSupabaseReady: isSupabaseConfigured,
-      setProUser,
       signOut,
       refreshProStatus,
+      pollProStatus,
       usageCount,
       remainingUses: Math.max(0, MAX_FREE_USES - usageCount),
       incrementUsage,
@@ -250,9 +252,9 @@ export const AuthProvider: FC<{ children: ReactNode }> = ({ children }) => {
       isProUser,
       isProLoading,
       usageCount,
-      setProUser,
       signOut,
       refreshProStatus,
+      pollProStatus,
       incrementUsage,
       resetUsage,
     ]

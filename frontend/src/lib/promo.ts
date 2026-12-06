@@ -1,103 +1,94 @@
 // frontend/src/lib/promo.ts
-// Promo-code / license-key verification for the upgrade modal.
+// Promo-code / license-key redemption for the upgrade modal.
 //
-// A code is accepted when it matches one of the locally configured codes
-// (VITE_PRO_PROMO_CODES, VITE_PRO_PROMO_CODE, VITE_PADDLE_PROMO_CODE) or an
-// active row in the Supabase `license_keys` table.
+// Codes are NOT shipped in the bundle and the browser cannot read them any more.
+// The old implementation compared the entered code against VITE_PRO_PROMO_CODES
+// and wrote `has_pro_access` to localStorage, so anyone could read the codes out
+// of the JS bundle (or just set the localStorage flag) and unlock Pro for free.
 //
-// Supabase is optional here: when the project is not configured — or the
-// `license_keys` table has not been created yet — the lookup degrades to the
-// configured list instead of throwing, so a missing table can never break the
-// web checkout or crash the upgrade modal.
-//
-// NOTE: a client-side lookup can only be as private as its RLS policies. If the
-// `license_keys` table is enabled in Supabase, keep it readable through a
-// policy/edge function that returns a boolean for a single submitted code
-// (rather than exposing the whole table to the anon key), otherwise the codes
-// could be enumerated by anyone holding the public client key.
+// Redemption now happens in the `redeem-code` Edge Function: it requires a
+// signed-in user, hashes the normalised code, locks the license row, enforces the
+// redemption budget and writes a server-side grant. The client only learns the
+// outcome and then re-reads `profiles.is_pro` from the server.
 
-import { LOCAL_PRO_ACCESS_KEY } from '../store/auth-context';
-import { supabase } from './supabase';
+import { readFunctionError, supabase } from './supabase';
 
-/** localStorage flag set whenever a code (or checkout) grants Pro on a device. */
-export const PROMO_ACCESS_STORAGE_KEY = LOCAL_PRO_ACCESS_KEY;
+export type RedemptionResult =
+  /** The server granted (or already had granted) Pro for this code. */
+  | { status: 'accepted'; message: string }
+  /** The code is unknown, revoked, expired, exhausted or malformed. */
+  | { status: 'rejected'; message: string }
+  /** Network/config failure — the code may still be fine. */
+  | { status: 'error'; message: string };
 
-export type PromoResult = 'accepted' | 'invalid';
+const GENERIC_ERROR = 'Could not redeem the code right now. Try again.';
+const INVALID_MESSAGE = 'That code is not valid.';
 
+/**
+ * Must match `normalizeCode()` in supabase/functions/redeem-code/index.ts, which
+ * in turn must match how `license_keys.code_hash` is seeded.
+ */
 function normalizeCode(code: string): string {
-  return code.trim().toUpperCase();
-}
-
-/** Codes shipped via env: comma-separated list plus the two legacy single vars. */
-function readConfiguredCodes(): string[] {
-  const configured = [
-    import.meta.env.VITE_PRO_PROMO_CODES as string | undefined,
-    import.meta.env.VITE_PRO_PROMO_CODE as string | undefined,
-    import.meta.env.VITE_PADDLE_PROMO_CODE as string | undefined,
-  ];
-  return configured
-    .flatMap((value) => (typeof value === 'string' ? value.split(',') : []))
-    .map(normalizeCode)
-    .filter(Boolean);
+  return code.trim().toUpperCase().replace(/\s+/g, '');
 }
 
 /**
- * Looks the code up in `license_keys`.
- * Returns true/false when Supabase answers, or null when it cannot be consulted
- * (client not configured, table missing, network error) — callers treat null as
- * "unknown", never as "invalid".
+ * Cheap client-side sanity check, mirroring the bounds enforced by the
+ * `redeem-code` Edge Function; the server remains the only authority.
  */
-async function lookupSupabaseLicenseKey(code: string): Promise<boolean | null> {
-  if (!supabase) return null;
+function isValidCodeFormat(code: string): boolean {
+  const normalized = normalizeCode(code);
+  return normalized.length >= 4 && normalized.length <= 128;
+}
+
+/**
+ * Redeems a promo / license code on the server. Never throws.
+ *
+ * The caller must re-read the server entitlement afterwards: a redirect-loop
+ * style "accepted" answer is not proof of Pro, only `profiles.is_pro` is.
+ */
+export async function redeemCode(code: string): Promise<RedemptionResult> {
+  const normalized = normalizeCode(code);
+
+  if (!normalized) {
+    return { status: 'rejected', message: 'Enter a promo code.' };
+  }
+  if (!isValidCodeFormat(normalized)) {
+    return { status: 'rejected', message: INVALID_MESSAGE };
+  }
+  if (!supabase) {
+    return {
+      status: 'error',
+      message: 'Promo codes are unavailable because Supabase is not configured on this device.',
+    };
+  }
+
   try {
-    const { data, error } = await supabase
-      .from('license_keys')
-      .select('*')
-      .ilike('code', code)
-      .limit(1);
+    const { data, error } = await supabase.functions.invoke('redeem-code', {
+      body: { code: normalized },
+    });
 
     if (error) {
-      if (import.meta.env.DEV) {
-        console.warn('[promo] license_keys lookup failed:', error.message);
+      const details = await readFunctionError(error);
+      if (details.status === 401) {
+        return { status: 'error', message: details.message ?? 'Log in to redeem a code.' };
       }
-      return null;
+      if (details.status && details.status >= 400 && details.status < 500) {
+        return { status: 'rejected', message: details.message ?? INVALID_MESSAGE };
+      }
+      return { status: 'error', message: details.message ?? GENERIC_ERROR };
     }
-    if (!Array.isArray(data) || data.length === 0) return null;
 
-    const row = data[0] as Record<string, unknown>;
-    const revoked = row.revoked === true || row.redeemed === true;
-    const inactive = row.is_active === false || row.active === false;
-    if (revoked || inactive) return false;
-
-    if (typeof row.expires_at === 'string') {
-      const expiry = Date.parse(row.expires_at);
-      if (Number.isFinite(expiry) && expiry < Date.now()) return false;
+    const payload = (data ?? {}) as { ok?: boolean; message?: string; error?: string };
+    if (payload.ok === true) {
+      return { status: 'accepted', message: payload.message ?? 'Pro unlocked.' };
     }
-    return true;
-  } catch (error) {
-    if (import.meta.env.DEV) {
-      console.warn('[promo] license_keys lookup threw:', error);
-    }
-    return null;
+    return {
+      status: 'rejected',
+      message: payload.error ?? payload.message ?? INVALID_MESSAGE,
+    };
+  } catch (err) {
+    console.error('[promo] redeem-code request failed:', err);
+    return { status: 'error', message: GENERIC_ERROR };
   }
-}
-
-/** Grants the local device entitlement that `readStoredProStatus` reads back. */
-export function grantLocalProAccess(): void {
-  try {
-    localStorage.setItem(PROMO_ACCESS_STORAGE_KEY, 'true');
-  } catch {
-    // localStorage can be unavailable (private mode / restricted file://).
-  }
-}
-
-/** Verifies a promo code. Never throws. */
-export async function verifyPromoCode(code: string): Promise<PromoResult> {
-  const normalized = normalizeCode(code);
-  if (!normalized) return 'invalid';
-
-  if (readConfiguredCodes().includes(normalized)) return 'accepted';
-
-  const fromSupabase = await lookupSupabaseLicenseKey(normalized);
-  return fromSupabase === true ? 'accepted' : 'invalid';
 }

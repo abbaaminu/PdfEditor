@@ -109,7 +109,6 @@ export default defineConfig({
             if (id.includes('pdf-lib')) return 'vendor-pdflib';
             if (id.includes('docx')) return 'vendor-docx';
             if (id.includes('mammoth')) return 'vendor-mammoth';
-            if (id.includes('xlsx')) return 'vendor-xlsx';
             // Keep UI framework libraries together
             if (id.includes('react') || id.includes('lucide-react')) {
               return 'vendor-ui';

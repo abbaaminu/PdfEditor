@@ -1,9 +1,31 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { BadgeCheck, Check, CircleAlert, Crown, LoaderCircle, Sparkles, X } from 'lucide-react';
-import { grantLocalProAccess, verifyPromoCode } from '../lib/promo';
+import {
+  BadgeCheck,
+  Check,
+  CircleAlert,
+  CreditCard,
+  Crown,
+  ExternalLink,
+  LoaderCircle,
+  Sparkles,
+  X,
+} from 'lucide-react';
+import { redeemCode } from '../lib/promo';
 import { supabase } from '../lib/supabase';
 import { useAuthStore } from '../store/auth-context';
 import { useToast } from './toast-context';
+import {
+  externalPaymentsHidden,
+  isElectronApp as isElectron,
+  WEB_UPGRADE_URL,
+} from '../lib/payments';
+import {
+  PAYSTACK_MONTHLY_NAIRA,
+  createPaystackManageLink,
+  fetchOwnSubscription,
+  startPaystackCheckout,
+} from '../lib/paystack';
+import type { OwnSubscription } from '../lib/paystack';
 
 interface UpgradeModalProps {
   isOpen: boolean;
@@ -45,22 +67,7 @@ const COMPLETED_EVENT = 'checkout.completed';
 const CLOSED_EVENT = 'checkout.closed';
 const FAILED_EVENTS = new Set(['checkout.error', 'checkout.failed']);
 
-/**
- * True inside the Electron desktop shell. The preload bridge always exposes
- * `window.electron`, so the UA check is only a fallback for edge cases.
- */
-const isElectron =
-  /electron/i.test(navigator.userAgent) ||
-  Boolean((window as unknown as { electron?: unknown }).electron);
-
-/**
- * Hosted checkout used by the desktop build. Paddle's JS Checkout is
- * web-only, so desktop users complete the purchase in their default browser
- * and the license is applied when they come back to the app.
- */
-const WEB_UPGRADE_URL =
-  (import.meta.env.VITE_WEB_UPGRADE_URL as string | undefined)?.trim() ||
-  'https://pdf.stackbuildco.com/upgrade';
+/** Hosted checkout used by the desktop build lives in `lib/payments`. */
 
 let paddleInitialization: Promise<PaddleInstance | null> | null = null;
 
@@ -93,72 +100,40 @@ function describeError(err: unknown): string {
 }
 
 /**
- * Mirrors a completed checkout onto the signed-in account's `profiles` row so
- * the entitlement follows the user rather than a single device.
- *
- * Returns `null` on success — and also when there is no account to attach the
- * purchase to (guest checkout, demo checkout, signed-out user) — or the error
- * message when the write failed. Never throws.
+ * Formats a billing timestamp for the "Pro is Active" screen. Falls back to the
+ * raw value so an unexpected format is visible rather than swallowed.
  */
-async function persistProStatusToProfile(): Promise<string | null> {
-  if (!supabase) return null;
-  try {
-    const {
-      data: { user: account },
-      error: userError,
-    } = await supabase.auth.getUser();
-
-    if (userError) {
-      // A guest/demo checkout has no session — that is not a failure.
-      if (/session missing|not authenticated|invalid claim/i.test(userError.message)) return null;
-      throw userError;
-    }
-    if (!account) return null;
-
-    const { error: upsertError } = await supabase
-      .from('profiles')
-      .upsert({ id: account.id, email: account.email, is_pro: true });
-    if (upsertError) throw upsertError;
-    return null;
-  } catch (err) {
-    return describeError(err);
-  }
+function formatBillingDate(value: string): string {
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return value;
+  return date.toLocaleDateString(undefined, {
+    year: 'numeric',
+    month: 'short',
+    day: 'numeric',
+  });
 }
 
 /**
- * Stores Pro on the account after a successful checkout.
- *
- * Retries a few times because Paddle's webhook normally records the
- * subscription a moment *after* the browser-side checkout completes, and the
- * `profiles` policy only accepts the write once an active subscription exists.
- * Every failed attempt is logged (never silently swallowed) and a final
- * failure is reported through `onFailure`.
+ * One-line summary of the row that keeps this account Pro, e.g.
+ * "Billed via Paystack · renews Jan 12, 2026".
  */
-async function syncProStatusToProfile(onFailure: (message: string) => void): Promise<void> {
-  const maxAttempts = 3;
-  let lastError = 'unknown error';
-
-  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
-    lastError = (await persistProStatusToProfile()) ?? '';
-    if (!lastError) return;
-    console.error(
-      `Supabase Profile Error: Pro status sync failed (attempt ${attempt}/${maxAttempts}):`,
-      lastError
-    );
-    if (attempt < maxAttempts) {
-      await new Promise((resolve) => setTimeout(resolve, 2000));
-    }
-  }
-
-  onFailure(lastError);
+function describeSubscription(subscription: OwnSubscription): string {
+  const rail = subscription.provider === 'paystack' ? 'Paystack' : 'Paddle';
+  const when = subscription.currentPeriodEnd
+    ? ` · ${subscription.cancelAtPeriodEnd ? 'ends' : 'renews'} ${formatBillingDate(
+        subscription.currentPeriodEnd
+      )}`
+    : '';
+  return `Billed via ${rail}${when}`;
 }
 
 export const UpgradeModal: React.FC<UpgradeModalProps> = ({ isOpen, onClose, message }) => {
-  const { isProUser, setProUser, signOut, user } = useAuthStore();
+  const { isProUser, pollProStatus, refreshProStatus, signOut, user } = useAuthStore();
   const toast = useToast();
 
   const [billingCycle, setBillingCycle] = useState<BillingCycle>('monthly');
   const [isCheckingOut, setIsCheckingOut] = useState(false);
+  const [isAwaitingActivation, setIsAwaitingActivation] = useState(false);
   const [isDemoCheckout, setIsDemoCheckout] = useState(false);
   const [promoCode, setPromoCode] = useState('');
   const [promoError, setPromoError] = useState('');
@@ -168,9 +143,16 @@ export const UpgradeModal: React.FC<UpgradeModalProps> = ({ isOpen, onClose, mes
   const [authPassword, setAuthPassword] = useState('');
   const [authError, setAuthError] = useState('');
   const [isAuthenticating, setIsAuthenticating] = useState(false);
+  /** Paystack checkout is a full-page redirect, so this only covers the request. */
+  const [isStartingPaystack, setIsStartingPaystack] = useState(false);
+  const [isOpeningManage, setIsOpeningManage] = useState(false);
+  /** Billing rail / renewal date shown on the "Pro is Active" screen. */
+  const [ownSubscription, setOwnSubscription] = useState<OwnSubscription | null>(null);
 
   const sessionActiveRef = useRef(false);
   const demoTimerRef = useRef<number | null>(null);
+  /** Set by the DEV-only fake checkout so it is never mistaken for a real sale. */
+  const demoCheckoutRef = useRef(false);
 
   useEffect(() => {
     if (isOpen) return;
@@ -191,9 +173,26 @@ export const UpgradeModal: React.FC<UpgradeModalProps> = ({ isOpen, onClose, mes
     };
   }, []);
 
+  // Only needed by the "Pro is Active" screen: which rail billed this account,
+  // when it renews, and whether Paystack's manage/cancel page is available.
+  // The stale value is never rendered (the Pro branch is what uses it), so it is
+  // only ever *set* from the async result rather than cleared in the effect body.
+  useEffect(() => {
+    if (!isOpen || !isProUser || !user) return;
+    let active = true;
+    void fetchOwnSubscription(user.id).then((subscription) => {
+      if (active) setOwnSubscription(subscription);
+    });
+    return () => {
+      active = false;
+    };
+  }, [isOpen, isProUser, user]);
+
   const handleClose = useCallback(() => {
     sessionActiveRef.current = false;
+    demoCheckoutRef.current = false;
     setIsCheckingOut(false);
+    setIsAwaitingActivation(false);
     setIsDemoCheckout(false);
     if (demoTimerRef.current !== null) {
       window.clearTimeout(demoTimerRef.current);
@@ -211,25 +210,50 @@ export const UpgradeModal: React.FC<UpgradeModalProps> = ({ isOpen, onClose, mes
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [handleClose, isOpen]);
 
-  const handlePurchaseComplete = useCallback(() => {
+  const handlePurchaseComplete = useCallback(async () => {
     if (!sessionActiveRef.current) return;
     sessionActiveRef.current = false;
     if (demoTimerRef.current !== null) {
       window.clearTimeout(demoTimerRef.current);
       demoTimerRef.current = null;
     }
-    setProUser(true);
-    toast.success('Welcome to Pro! All Pro features are now unlocked on this device.');
-    // Persist the purchase against the account (signed-in web checkouts). Runs
-    // in the background so the local unlock is never blocked by the network,
-    // and reports/re-records failures instead of failing quietly.
-    void syncProStatusToProfile((message) => {
+
+    // The DEV-only fake checkout never hits Paddle, so there is no webhook that
+    // could grant anything server-side. Say so instead of pretending.
+    if (demoCheckoutRef.current) {
+      demoCheckoutRef.current = false;
+      setIsDemoCheckout(false);
+      setIsCheckingOut(false);
       toast.error(
-        `Pro is unlocked on this device, but saving it to your account failed: ${message}`
+        'Demo checkout: no payment was taken, so nothing was activated. Pro is granted by the Paddle webhook only.'
       );
-    });
-    handleClose();
-  }, [handleClose, setProUser, toast]);
+      return;
+    }
+
+    if (!user) {
+      setIsCheckingOut(false);
+      toast.error('Log in so the purchase can be attached to your account.');
+      return;
+    }
+
+    // Pro is granted by the Paddle webhook, never by this callback. Wait for the
+    // server to report the new entitlement; if the webhook is slow we say
+    // "still processing" rather than unlocking anything locally.
+    setIsCheckingOut(false);
+    setIsAwaitingActivation(true);
+    const unlocked = await pollProStatus();
+    setIsAwaitingActivation(false);
+
+    if (unlocked) {
+      toast.success('Welcome to Pro! All Pro features are now unlocked.');
+      handleClose();
+      return;
+    }
+
+    toast.error(
+      'Payment received. Activation is still processing — reopen this window in a minute and your Pro access will be there.'
+    );
+  }, [handleClose, pollProStatus, toast, user]);
 
   const handleAuthSubmit = useCallback(async () => {
     if (!supabase) {
@@ -279,10 +303,18 @@ export const UpgradeModal: React.FC<UpgradeModalProps> = ({ isOpen, onClose, mes
       }
 
       if (isPro) {
-        grantLocalProAccess();
-        setProUser(true);
-        toast.success('Pro Activated!');
-        handleClose();
+        // The database says this account is Pro; mirror that server answer into
+        // the store instead of trusting a local flag. `userId` is passed
+        // explicitly because the provider's session ref may still be empty.
+        const unlocked = await refreshProStatus(userId);
+        if (unlocked) {
+          toast.success('Pro Activated!');
+          handleClose();
+        } else {
+          setAuthError(
+            'Signed in, but your Pro status could not be confirmed. Reload the app to try again.'
+          );
+        }
       } else if (profileError) {
         setAuthError(
           `Signed in, but your Pro status could not be verified: ${profileError}`
@@ -296,7 +328,7 @@ export const UpgradeModal: React.FC<UpgradeModalProps> = ({ isOpen, onClose, mes
     } finally {
       setIsAuthenticating(false);
     }
-  }, [authEmail, authMode, authPassword, handleClose, setProUser, toast]);
+  }, [authEmail, authMode, authPassword, handleClose, refreshProStatus, toast]);
 
   const handleCheckoutEvent = useCallback(
     (event: PaddleEvent) => {
@@ -310,7 +342,7 @@ export const UpgradeModal: React.FC<UpgradeModalProps> = ({ isOpen, onClose, mes
         event?.name === COMPLETED_EVENT ||
         nestedType === COMPLETED_EVENT;
       if (completed) {
-        handlePurchaseComplete();
+        void handlePurchaseComplete();
         return;
       }
       const closed = event?.type === CLOSED_EVENT || event?.name === CLOSED_EVENT;
@@ -323,10 +355,21 @@ export const UpgradeModal: React.FC<UpgradeModalProps> = ({ isOpen, onClose, mes
   );
 
   const startCheckout = useCallback(async (overridePromo?: string) => {
-    if (isCheckingOut) return;
+    if (isCheckingOut || isAwaitingActivation) return;
+
+    // A purchase must belong to an account: the webhook maps the transaction to
+    // a user through customData.user_id, so a signed-out checkout would be paid
+    // for but never credited.
+    if (!user) {
+      toast.error('Log in or create an account first — the purchase has to be linked to your account.');
+      return;
+    }
+
+    const purchaser = user;
     sessionActiveRef.current = true;
-    setIsCheckingOut(true);
+    demoCheckoutRef.current = false;
     setIsDemoCheckout(false);
+    setIsCheckingOut(true);
 
     // Desktop (Electron) builds never initialise Paddle locally: send the user
     // to the hosted web checkout in their default browser instead. The web app
@@ -349,13 +392,12 @@ export const UpgradeModal: React.FC<UpgradeModalProps> = ({ isOpen, onClose, mes
         const options: PaddleCheckoutOpenOptions = {
           items,
           discountCode: activeDiscount,
+          // Always present: the webhook refuses events it cannot attribute.
+          customData: { user_id: purchaser.id },
           successCallback: handlePurchaseComplete,
           eventCallback: handleCheckoutEvent,
         };
-        if (user?.email) options.customer = { email: user.email };
-        if (user?.id) {
-          options.customData = { user_id: user.id };
-        }
+        if (purchaser.email) options.customer = { email: purchaser.email };
         return options;
       };
 
@@ -400,10 +442,12 @@ export const UpgradeModal: React.FC<UpgradeModalProps> = ({ isOpen, onClose, mes
       // 3. Development fallback
       if (import.meta.env.DEV) {
         if (!sessionActiveRef.current) return;
+        // Marked so the fake completion never claims a real entitlement.
+        demoCheckoutRef.current = true;
         setIsDemoCheckout(true);
         demoTimerRef.current = window.setTimeout(() => {
           demoTimerRef.current = null;
-          handlePurchaseComplete();
+          void handlePurchaseComplete();
         }, 700);
         return;
       }
@@ -422,33 +466,110 @@ export const UpgradeModal: React.FC<UpgradeModalProps> = ({ isOpen, onClose, mes
     } finally {
       setIsCheckingOut(false);
     }
-  }, [billingCycle, handleCheckoutEvent, handleClose, handlePurchaseComplete, isCheckingOut, promoCode, toast, user]);
+  }, [billingCycle, handleCheckoutEvent, handleClose, handlePurchaseComplete, isAwaitingActivation, isCheckingOut, promoCode, toast, user]);
+
+  /**
+   * Paystack (NGN) checkout, shown only for the monthly plan.
+   *
+   * The browser asks the `paystack-init` Edge Function for a hosted checkout URL:
+   * the plan, the ₦2,000 amount and the customer email all come from the server,
+   * so nothing about the price can be tampered with here. Pro is granted
+   * afterwards by the webhook (and confirmed by `paystack-verify` on return).
+   */
+  const startPaystackCheckoutFlow = useCallback(async () => {
+    if (isCheckingOut || isAwaitingActivation || isStartingPaystack) return;
+
+    if (!user) {
+      toast.error('Log in or create an account first — the payment has to be linked to your account.');
+      return;
+    }
+
+    // Desktop shells cannot return from a full-page redirect, so they open the
+    // hosted web upgrade page in the browser (same destination as Paddle).
+    if (isElectron) {
+      window.open(WEB_UPGRADE_URL, '_blank');
+      toast.success(
+        `Checkout opened in your browser. If it did not appear, visit ${WEB_UPGRADE_URL}.`
+      );
+      handleClose();
+      return;
+    }
+
+    setIsStartingPaystack(true);
+    const outcome = await startPaystackCheckout();
+
+    if (outcome.status === 'redirect') {
+      // Full-page navigation on purpose: Paystack hosts the card form and the
+      // server — not this callback — decides whether Pro is granted.
+      window.location.assign(outcome.authorizationUrl);
+      return;
+    }
+
+    setIsStartingPaystack(false);
+    toast.error(outcome.message);
+  }, [
+    handleClose,
+    isAwaitingActivation,
+    isCheckingOut,
+    isStartingPaystack,
+    toast,
+    user,
+  ]);
+
+  const openManageSubscription = useCallback(async () => {
+    if (isOpeningManage) return;
+    setIsOpeningManage(true);
+    const result = await createPaystackManageLink();
+    setIsOpeningManage(false);
+    if (result.status === 'ok') {
+      window.open(result.url, '_blank', 'noopener,noreferrer');
+      return;
+    }
+    toast.error(result.message);
+  }, [isOpeningManage, toast]);
 
   const applyPromoCode = useCallback(async () => {
     const trimmedCode = promoCode.trim();
     if (!trimmedCode || isApplyingPromo) return;
 
+    if (!user) {
+      setPromoError('Log in first — a promo code is added to your account.');
+      return;
+    }
+
     setIsApplyingPromo(true);
     setPromoError('');
 
     try {
-      // Checks the configured promo list first, then the Supabase
-      // `license_keys` table (which may not exist yet — that is not an error).
-      const result = await verifyPromoCode(trimmedCode);
-      if (result === 'accepted') {
-        // Persist the device entitlement, flip the store and dismiss the modal.
-        grantLocalProAccess();
-        sessionActiveRef.current = true;
-        handlePurchaseComplete();
+      // The code is verified and consumed by the `redeem-code` Edge Function.
+      // Nothing about the code list lives in this bundle any more.
+      const result = await redeemCode(trimmedCode);
+      if (result.status === 'accepted') {
+        // The grant is already committed in Postgres; re-read it from the server
+        // instead of unlocking anything locally.
+        const unlocked = await refreshProStatus(user.id);
+        if (unlocked) {
+          toast.success('Pro Activated!');
+          handleClose();
+        } else {
+          setPromoError(
+            'The code was accepted and saved to your account, but your Pro status could not be loaded. Reload the app to see it.'
+          );
+        }
         return;
       }
-      setPromoError('Invalid code');
+      setPromoError(result.message);
     } catch (err) {
-      setPromoError(err instanceof Error ? err.message : 'Invalid code');
+      // redeemCode never throws, but an unexpected failure must not be silent.
+      console.error('[upgrade] promo redemption failed:', err);
+      setPromoError('Could not redeem the code right now. Try again.');
     } finally {
       setIsApplyingPromo(false);
     }
-  }, [handlePurchaseComplete, isApplyingPromo, promoCode]);
+  }, [handleClose, isApplyingPromo, promoCode, refreshProStatus, toast, user]);
+
+  // Any in-flight purchase blocks all the purchase buttons.
+  const isCheckoutBusy = isCheckingOut || isAwaitingActivation || isStartingPaystack;
 
   if (!isOpen) return null;
 
@@ -486,8 +607,11 @@ export const UpgradeModal: React.FC<UpgradeModalProps> = ({ isOpen, onClose, mes
           </div>
           <h3 className="text-2xl font-bold">Pro is Active</h3>
           <p className="mt-2 text-sm text-slate-400">
-            Your Pro features are unlocked on this device. Thank you for supporting the app!
+            Your Pro features are unlocked on your account. Thank you for supporting the app!
           </p>
+          {ownSubscription && (
+            <p className="mt-1 text-xs text-slate-500">{describeSubscription(ownSubscription)}</p>
+          )}
           <button
             type="button"
             onClick={handleClose}
@@ -495,6 +619,21 @@ export const UpgradeModal: React.FC<UpgradeModalProps> = ({ isOpen, onClose, mes
           >
             Continue
           </button>
+          {ownSubscription?.provider === 'paystack' && (
+            <button
+              type="button"
+              onClick={() => void openManageSubscription()}
+              disabled={isOpeningManage}
+              className="mt-3 flex w-full items-center justify-center gap-2 rounded-xl border border-slate-700 py-3 font-semibold text-slate-200 transition hover:border-indigo-400/60 hover:text-white disabled:cursor-not-allowed disabled:opacity-60"
+            >
+              {isOpeningManage ? (
+                <LoaderCircle className="h-5 w-5 animate-spin" />
+              ) : (
+                <ExternalLink className="h-5 w-5" />
+              )}
+              Manage or cancel subscription
+            </button>
+          )}
           {user && (
             <button
               type="button"
@@ -553,6 +692,15 @@ export const UpgradeModal: React.FC<UpgradeModalProps> = ({ isOpen, onClose, mes
           <div className="mt-4 flex items-start gap-2 rounded-lg border border-amber-500/30 bg-amber-500/10 p-3 text-left text-sm leading-relaxed text-amber-200">
             <CircleAlert className="mt-0.5 h-4 w-4 shrink-0" />
             <span>{message}</span>
+          </div>
+        )}
+
+        {isAwaitingActivation && (
+          <div className="mt-4 flex items-start gap-2 rounded-lg border border-indigo-500/30 bg-indigo-500/10 p-3 text-left text-sm leading-relaxed text-indigo-200">
+            <LoaderCircle className="mt-0.5 h-4 w-4 shrink-0 animate-spin" />
+            <span>
+              Confirming your subscription with Paddle… this usually takes a few seconds.
+            </span>
           </div>
         )}
 
@@ -683,23 +831,73 @@ export const UpgradeModal: React.FC<UpgradeModalProps> = ({ isOpen, onClose, mes
           </li>
         </ul>
 
-        <button
-          type="button"
-          onClick={() => void startCheckout()}
-          disabled={isCheckingOut}
-          className="mt-6 flex w-full items-center justify-center gap-2 rounded-xl bg-indigo-600 py-3 font-semibold text-white shadow-lg transition hover:bg-indigo-500 active:scale-98 disabled:cursor-not-allowed disabled:opacity-70"
-        >
-          {isCheckingOut ? (
-            <LoaderCircle className="h-5 w-5 animate-spin" />
-          ) : (
-            <Sparkles className="h-5 w-5" />
-          )}
-          {isCheckingOut
-            ? 'Opening checkout…'
-            : isElectron
-              ? 'Subscribe in browser'
-              : `Subscribe for ${billingCycle === 'monthly' ? '$2.00 / month' : '$20.00 / year'}`}
-        </button>
+        {externalPaymentsHidden ? (
+          <p className="mt-6 rounded-lg border border-slate-800 bg-slate-800/50 p-3 text-center text-xs leading-relaxed text-slate-400">
+            Subscriptions are not available in this build. Use the web app to subscribe, or
+            redeem a promo code below.
+          </p>
+        ) : (
+          <>
+            <button
+              type="button"
+              onClick={() => void startCheckout()}
+              disabled={isCheckoutBusy || !user}
+              className="mt-6 flex w-full items-center justify-center gap-2 rounded-xl bg-indigo-600 py-3 font-semibold text-white shadow-lg transition hover:bg-indigo-500 active:scale-98 disabled:cursor-not-allowed disabled:opacity-70"
+            >
+              {isCheckoutBusy ? (
+                <LoaderCircle className="h-5 w-5 animate-spin" />
+              ) : (
+                <Sparkles className="h-5 w-5" />
+              )}
+              {isAwaitingActivation
+                ? 'Confirming with Paddle…'
+                : isCheckingOut
+                  ? 'Opening checkout…'
+                  : !user
+                    ? 'Log in to subscribe'
+                    : isElectron
+                      ? 'Subscribe in browser'
+                      : `Subscribe for ${billingCycle === 'monthly' ? '$2.00 / month' : '$20.00 / year'}`}
+            </button>
+
+            {/* Paystack is NGN-card only and monthly only; the amount and plan are
+                fixed server-side by the `paystack-init` Edge Function. */}
+            {billingCycle === 'monthly' && (
+              <div className="mt-3">
+                <div className="mb-3 flex items-center gap-3">
+                  <span aria-hidden="true" className="h-px flex-1 bg-slate-800" />
+                  <span className="text-[11px] font-semibold uppercase tracking-wide text-slate-500">
+                    or pay in Naira
+                  </span>
+                  <span aria-hidden="true" className="h-px flex-1 bg-slate-800" />
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void startPaystackCheckoutFlow()}
+                  disabled={isCheckoutBusy || !user}
+                  className="flex w-full items-center justify-center gap-2 rounded-xl border border-emerald-500/50 bg-emerald-500/10 py-3 font-semibold text-emerald-200 transition hover:bg-emerald-500/20 active:scale-98 disabled:cursor-not-allowed disabled:opacity-70"
+                >
+                  {isStartingPaystack ? (
+                    <LoaderCircle className="h-5 w-5 animate-spin" />
+                  ) : (
+                    <CreditCard className="h-5 w-5" />
+                  )}
+                  {isStartingPaystack
+                    ? 'Opening Paystack…'
+                    : `Pay with Paystack (NGN ${PAYSTACK_MONTHLY_NAIRA.toLocaleString()}/month)`}
+                </button>
+                <p className="mt-2 text-center text-xs text-slate-400">
+                  Naira cards · renews monthly · cancel any time from the manage link
+                </p>
+              </div>
+            )}
+          </>
+        )}
+        {!user && !externalPaymentsHidden && (
+          <p className="mt-2 text-center text-xs text-slate-400">
+            Subscriptions are tied to your account — log in or sign up above to continue.
+          </p>
+        )}
 
         <div className="mt-4 border-t border-slate-800 pt-4">
           <label htmlFor="promo-code" className="block text-xs font-semibold text-slate-400">
@@ -721,14 +919,14 @@ export const UpgradeModal: React.FC<UpgradeModalProps> = ({ isOpen, onClose, mes
               }}
               placeholder="Enter code"
               autoComplete="off"
-              disabled={isApplyingPromo}
+              disabled={isApplyingPromo || !user}
               aria-invalid={Boolean(promoError)}
               className="min-w-0 flex-1 rounded-lg border border-slate-700 bg-slate-800 px-3 py-2 text-sm text-slate-100 placeholder:text-slate-500 focus:outline-none focus:ring-2 focus:ring-indigo-500"
             />
             <button
               type="button"
               onClick={() => void applyPromoCode()}
-              disabled={!promoCode.trim() || isCheckingOut || isApplyingPromo}
+              disabled={!promoCode.trim() || isCheckingOut || isApplyingPromo || !user}
               className="flex items-center gap-1.5 rounded-lg border border-indigo-500/50 px-3 py-2 text-xs font-semibold text-indigo-300 transition hover:bg-indigo-500/10 disabled:cursor-not-allowed disabled:opacity-50"
             >
               {isApplyingPromo && <LoaderCircle className="h-3.5 w-3.5 animate-spin" />}
@@ -739,6 +937,9 @@ export const UpgradeModal: React.FC<UpgradeModalProps> = ({ isOpen, onClose, mes
             <p role="alert" className="mt-2 text-xs text-red-300">
               {promoError}
             </p>
+          )}
+          {!user && !promoError && (
+            <p className="mt-2 text-xs text-slate-400">Log in to redeem a promo code.</p>
           )}
         </div>
 

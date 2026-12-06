@@ -6,6 +6,7 @@ import {
   FileText,
   FileType,
   Image as ImageIcon,
+  ImageDown,
   Layers,
   LoaderCircle,
   Play,
@@ -18,8 +19,11 @@ import { FREE_TRIAL_LIMIT_MESSAGE, MAX_FREE_USES, useAuthStore } from '../store/
 import { FileQueue } from './FileQueue';
 import type { QueuedFile } from './FileQueue';
 import { convertPdfToImages } from '../lib/pdfRenderer';
+import { formatBytes, MAX_REDUCE_SOURCE_BYTES, MAX_REDUCE_SOURCE_PIXELS, reduceImage } from '../lib/imageReducer';
+import type { ReduceImageFormat, ReduceImageResult } from '../lib/imageReducer';
 import type { LaunchedFile } from '../lib/launchQueue';
-import { describeSavedFile, saveFile } from '../utils/fileExport';
+import { describeSavedFile, isNativePlatform, saveFile } from '../utils/fileExport';
+import { createZip } from '../utils/zip';
 import { useToast } from './toast-context';
 
 export type PdfToolId =
@@ -28,6 +32,7 @@ export type PdfToolId =
   | 'merge-pdf'
   | 'convert-pdf-images'
   | 'images-to-pdf'
+  | 'reduce-image'
   | 'word-to-pdf'
   | 'edit-pdf';
 
@@ -48,7 +53,7 @@ const PDF_TOOLS: PdfToolDef[] = [
   {
     id: 'compress-pdf',
     label: 'Compress PDF',
-    description: 'Re-compress raster images with quality, DPI and JPEG controls.',
+    description: 'Shrink a PDF by rebuilding its pages as JPEG pictures, with DPI and quality controls.',
     icon: Archive,
   },
   {
@@ -68,6 +73,12 @@ const PDF_TOOLS: PdfToolDef[] = [
     label: 'Images to PDF',
     description: 'Assemble images from any folders with page size, orientation & margins.',
     icon: FileText,
+  },
+  {
+    id: 'reduce-image',
+    label: 'Reduce Picture Size',
+    description: 'Shrink JPG, PNG & WebP pictures with quality, resize and target-size limits.',
+    icon: ImageDown,
   },
   {
     id: 'word-to-pdf',
@@ -202,6 +213,11 @@ const OUTPUT_DPI_OPTIONS: SegOption<number>[] = [
   { value: 72, label: '72 DPI' },
   { value: 150, label: '150 DPI' },
   { value: 300, label: '300 DPI' },
+];
+
+const REDUCE_FORMAT_OPTIONS: SegOption<ReduceImageFormat>[] = [
+  { value: 'keep', label: 'Keep original' },
+  { value: 'webp', label: 'Convert to WebP' },
 ];
 
 /** Shared file-queue + run plumbing handed to each tool panel. */
@@ -376,6 +392,15 @@ function CompressPanel({
         disabled={processing}
       />
 
+      <div className="space-y-1 rounded-lg border border-amber-500/40 bg-amber-950/40 px-3 py-2 text-[11px] leading-relaxed text-amber-200">
+        <p className="font-semibold text-amber-100">Every page is rebuilt as a JPEG picture.</p>
+        <p>
+          Text stops being selectable or searchable, and links, forms and vector graphics are
+          flattened. Keep the original if you need a searchable PDF. If the re-compressed copy would
+          be larger, your original is returned unchanged.
+        </p>
+      </div>
+
       <div className="space-y-2">
         <p className="text-xs font-semibold uppercase tracking-wide text-slate-400">
           Quality preset
@@ -389,14 +414,14 @@ function CompressPanel({
 
       <div className="space-y-2">
         <p className="text-xs font-semibold uppercase tracking-wide text-slate-400">
-          Downsample embedded images to
+          Page raster resolution
         </p>
         <Segmented<DpiSelection> options={DPI_OPTIONS} value={dpi} onChange={setDpi} />
-        {dpi !== 'auto' && (
-          <p className="text-[11px] text-slate-500">
-            Force color/gray raster images to {dpi} DPI before re-encoding.
-          </p>
-        )}
+        <p className="text-[11px] text-slate-500">
+          {dpi === 'auto'
+            ? 'Auto follows the quality preset above.'
+            : `Every page is re-rendered at ${dpi} DPI (${(dpi / 72).toFixed(2)}× the page size in pixels) before JPEG encoding.`}
+        </p>
       </div>
 
       <div className="space-y-2">
@@ -474,6 +499,17 @@ function MergePanel({
 /* ------------------------------------------------------------------ */
 /* PDF to Images                                                        */
 /* ------------------------------------------------------------------ */
+/**
+ * The PDF→Images panel owns its own run button (it exports many files instead
+ * of calling `onRun`), so it receives the trial gate directly.
+ */
+interface PdfToImagePanelProps extends QueuePanelProps {
+  /** Trial gate: true when the user may start a conversion. */
+  canStartAction: () => boolean;
+  /** Records one free-trial use, called once per conversion. */
+  incrementUsage: () => void;
+}
+
 function PdfToImagePanel({
   files,
   processing,
@@ -481,7 +517,9 @@ function PdfToImagePanel({
   onRemoveFile,
   onClear,
   onMove,
-}: QueuePanelProps) {
+  canStartAction,
+  incrementUsage,
+}: PdfToImagePanelProps) {
   const [format, setFormat] = useState<ImageFormat>('png');
   const [dpi, setDpi] = useState(150);
   const [quality, setQuality] = useState(80);
@@ -530,6 +568,10 @@ function PdfToImagePanel({
       return;
     }
 
+    // Free-trial gate: checked before any rendering starts, so an exhausted
+    // non-Pro user never gets a free conversion by clicking Convert again.
+    if (!canStartAction()) return;
+
     setConverting(true);
     setConversionError('');
     setConversionNote('');
@@ -537,6 +579,8 @@ function PdfToImagePanel({
 
     let savedCount = 0;
     let lastSaved = '';
+    // One conversion counts as one use, no matter how many pages are exported.
+    let usageRecorded = false;
     try {
       for (let fileIndex = 0; fileIndex < sourceFiles.length; fileIndex += 1) {
         const sourceFile = sourceFiles[fileIndex];
@@ -548,6 +592,10 @@ function PdfToImagePanel({
             await saveImage(images[pageIndex], sourceFile.name, pageIndex + 1)
           );
           savedCount += 1;
+          if (!usageRecorded) {
+            usageRecorded = true;
+            incrementUsage();
+          }
         }
       }
       if (savedCount > 0) {
@@ -725,6 +773,383 @@ function ImagesToPdfPanel({
 }
 
 /* ------------------------------------------------------------------ */
+/* Reduce Picture Size                                                  */
+/* ------------------------------------------------------------------ */
+/**
+ * Re-encodes pictures on a canvas, so it exports its own files (like
+ * PDF→Images) and therefore receives the trial gate directly.
+ */
+interface ReduceImagePanelProps extends QueuePanelProps {
+  /** Trial gate: true when the user may start a reduction. */
+  canStartAction: () => boolean;
+  /** Records one free-trial use, called once per batch. */
+  incrementUsage: () => void;
+}
+
+type ReduceOutcome =
+  | { kind: 'ok'; sourceName: string; result: ReduceImageResult }
+  | { kind: 'error'; sourceName: string; message: string };
+
+/** "" / "abc" → null, "1920" → 1920 (the engine treats null as "no limit"). */
+function parsePixelLimit(value: string): number | null {
+  const parsed = Number.parseInt(value, 10);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+}
+
+function ReduceImagePanel({
+  files,
+  processing,
+  onAddFiles,
+  onRemoveFile,
+  onClear,
+  onMove,
+  canStartAction,
+  incrementUsage,
+}: ReduceImagePanelProps) {
+  const [format, setFormat] = useState<ReduceImageFormat>('keep');
+  const [quality, setQuality] = useState(75);
+  const [maxWidth, setMaxWidth] = useState('1920');
+  const [maxHeight, setMaxHeight] = useState('1920');
+  const [targetKb, setTargetKb] = useState('');
+  const [batchZip, setBatchZip] = useState(true);
+
+  const [reducing, setReducing] = useState(false);
+  const [progress, setProgress] = useState({ current: 0, total: 0, name: '' });
+  const [outcomes, setOutcomes] = useState<ReduceOutcome[]>([]);
+  const [summary, setSummary] = useState('');
+  const [runError, setRunError] = useState('');
+  const toast = useToast();
+
+  // ZIP is the web/Electron convenience: on Android every picture is written to
+  // the device documents folder instead, which the Files app already groups.
+  const zipAvailable = !isNativePlatform();
+  // PNG output has no quality knob, so the slider is only meaningful when at
+  // least one queued file is a JPEG/WebP (or when converting to WebP).
+  const qualityApplies =
+    format === 'webp' ||
+    files.length === 0 ||
+    files.some((file) => !file.name.toLowerCase().endsWith('.png'));
+
+  const compressionOptions = {
+    format,
+    quality,
+    maxWidth: parsePixelLimit(maxWidth),
+    maxHeight: parsePixelLimit(maxHeight),
+    targetBytes: (() => {
+      const parsed = Number.parseFloat(targetKb);
+      return Number.isFinite(parsed) && parsed > 0 ? Math.round(parsed * 1024) : null;
+    })(),
+  };
+
+  const handleReduce = async () => {
+    const sourceFiles = files
+      .map((queuedFile) => queuedFile.file)
+      .filter((file): file is File => Boolean(file));
+    if (sourceFiles.length !== files.length) {
+      setRunError('Please select the pictures again so they can be processed in the browser.');
+      return;
+    }
+    if (sourceFiles.length === 0) {
+      setRunError('Add at least one JPG, PNG or WebP picture.');
+      return;
+    }
+
+    // Free-trial gate: checked before the first decode, so an exhausted non-Pro
+    // user never gets a free batch by pressing the button twice.
+    if (!canStartAction()) return;
+
+    setReducing(true);
+    setRunError('');
+    setSummary('');
+    setOutcomes([]);
+    setProgress({ current: 0, total: sourceFiles.length, name: '' });
+
+    const collected: ReduceOutcome[] = [];
+    const reduced: { name: string; blob: Blob }[] = [];
+    let usageRecorded = false;
+    try {
+      for (let index = 0; index < sourceFiles.length; index += 1) {
+        const sourceFile = sourceFiles[index];
+        setProgress({ current: index + 1, total: sourceFiles.length, name: sourceFile.name });
+        try {
+          const result = await reduceImage(sourceFile, compressionOptions);
+          collected.push({ kind: 'ok', sourceName: sourceFile.name, result });
+          reduced.push({ name: result.fileName, blob: result.blob });
+          if (!usageRecorded) {
+            usageRecorded = true;
+            incrementUsage();
+          }
+        } catch (error) {
+          collected.push({
+            kind: 'error',
+            sourceName: sourceFile.name,
+            message: error instanceof Error ? error.message : 'The picture could not be reduced.',
+          });
+        }
+        // Surface each row as it finishes: a batch of phone photos takes a while
+        // and an empty panel looks frozen.
+        setOutcomes([...collected]);
+      }
+
+      if (reduced.length > 0) {
+        let message: string;
+        if (reduced.length > 1 && zipAvailable && batchZip) {
+          const archive = await createZip(
+            reduced.map((entry) => ({ name: entry.name, data: entry.blob }))
+          );
+          message = describeSavedFile(
+            await saveFile({
+              data: archive,
+              fileName: 'reduced-pictures.zip',
+              mimeType: 'application/zip',
+            })
+          );
+        } else {
+          const messages: string[] = [];
+          for (const entry of reduced) {
+            messages.push(
+              describeSavedFile(
+                await saveFile({
+                  data: entry.blob,
+                  fileName: entry.name,
+                  mimeType: entry.blob.type || 'application/octet-stream',
+                })
+              )
+            );
+          }
+          message =
+            messages.length === 1
+              ? messages[0]
+              : `${messages.length} pictures saved. ${messages[0]}`;
+        }
+        setSummary(message);
+        toast.success(message);
+      }
+    } catch (error) {
+      setRunError(error instanceof Error ? error.message : 'The pictures could not be saved.');
+    } finally {
+      setReducing(false);
+    }
+  };
+
+  const buffered = processing || reducing;
+
+  return (
+    <div className="space-y-4">
+      <FileQueue
+        title="Pictures to reduce"
+        accept=".png,.jpg,.jpeg,.webp,image/png,image/jpeg,image/webp"
+        files={files}
+        onAddFiles={onAddFiles}
+        onRemoveFile={onRemoveFile}
+        onClear={onClear}
+        onMove={onMove}
+        emptyHint="Add JPG, PNG or WebP pictures from any folders. Every file is reduced on its own."
+        disabled={buffered}
+      />
+
+      <div className="rounded-lg border border-slate-800 bg-slate-950/60 px-3 py-2 text-[11px] text-slate-500">
+        Everything runs on this device — nothing is uploaded. Pictures up to{' '}
+        {formatBytes(MAX_REDUCE_SOURCE_BYTES)} and{' '}
+        {Math.round(MAX_REDUCE_SOURCE_PIXELS / 1_000_000)} megapixels are supported; when a
+        re-encode cannot beat the original, the original file is kept.
+      </div>
+
+      <div className="space-y-2">
+        <p className="text-xs font-semibold uppercase tracking-wide text-slate-400">Output format</p>
+        <Segmented<ReduceImageFormat>
+          options={REDUCE_FORMAT_OPTIONS}
+          value={format}
+          onChange={setFormat}
+        />
+        <p className="text-[11px] text-slate-500">
+          Transparency is kept in every format. PNG is lossless and has no quality setting, so PNG
+          files shrink only by resizing — or convert them to WebP.
+        </p>
+      </div>
+
+      <div className="space-y-2">
+        <label
+          htmlFor="reduce-quality"
+          className="flex items-center justify-between text-xs font-semibold uppercase tracking-wide text-slate-400"
+        >
+          <span>Picture quality</span>
+          <span className="rounded bg-slate-800 px-2 py-0.5 text-indigo-300">
+            {qualityApplies ? `${quality}%` : 'PNG'}
+          </span>
+        </label>
+        <input
+          id="reduce-quality"
+          type="range"
+          min={10}
+          max={100}
+          step={5}
+          value={quality}
+          disabled={!qualityApplies || buffered}
+          onChange={(event) => setQuality(Number(event.target.value))}
+          className="w-full accent-indigo-500 disabled:opacity-50"
+        />
+        <p className="text-[11px] text-slate-500">
+          {qualityApplies
+            ? 'Applies to JPEG and WebP output. Lower values shrink more (10% smallest, 100% highest fidelity).'
+            : 'Every queued picture is a PNG, which is lossless — resize below or switch to WebP to shrink it.'}
+        </p>
+      </div>
+
+      <div className="grid grid-cols-2 gap-3">
+        <div className="space-y-1.5">
+          <label
+            htmlFor="reduce-max-width"
+            className="block text-xs font-semibold uppercase tracking-wide text-slate-400"
+          >
+            Max width (px)
+          </label>
+          <input
+            id="reduce-max-width"
+            type="number"
+            min={1}
+            max={12000}
+            inputMode="numeric"
+            value={maxWidth}
+            disabled={buffered}
+            onChange={(event) => setMaxWidth(event.target.value)}
+            placeholder="Original"
+            className="w-full rounded-lg border border-slate-700 bg-slate-800 px-3 py-2 text-sm text-slate-100 focus:outline-none focus:ring-2 focus:ring-indigo-500 disabled:opacity-60"
+          />
+        </div>
+        <div className="space-y-1.5">
+          <label
+            htmlFor="reduce-max-height"
+            className="block text-xs font-semibold uppercase tracking-wide text-slate-400"
+          >
+            Max height (px)
+          </label>
+          <input
+            id="reduce-max-height"
+            type="number"
+            min={1}
+            max={12000}
+            inputMode="numeric"
+            value={maxHeight}
+            disabled={buffered}
+            onChange={(event) => setMaxHeight(event.target.value)}
+            placeholder="Original"
+            className="w-full rounded-lg border border-slate-700 bg-slate-800 px-3 py-2 text-sm text-slate-100 focus:outline-none focus:ring-2 focus:ring-indigo-500 disabled:opacity-60"
+          />
+        </div>
+      </div>
+      <p className="text-[11px] text-slate-500">
+        Leave a field empty to keep the original dimension. The aspect ratio is always preserved and
+        EXIF orientation is applied, so nothing ends up sideways.
+      </p>
+
+      <div className="grid gap-3 sm:grid-cols-2">
+        <div className="space-y-1.5">
+          <label
+            htmlFor="reduce-target-kb"
+            className="block text-xs font-semibold uppercase tracking-wide text-slate-400"
+          >
+            Target size (KB, optional)
+          </label>
+          <input
+            id="reduce-target-kb"
+            type="number"
+            min={1}
+            max={50000}
+            inputMode="numeric"
+            value={targetKb}
+            disabled={buffered}
+            onChange={(event) => setTargetKb(event.target.value)}
+            placeholder="e.g. 200"
+            className="w-full rounded-lg border border-slate-700 bg-slate-800 px-3 py-2 text-sm text-slate-100 focus:outline-none focus:ring-2 focus:ring-indigo-500 disabled:opacity-60"
+          />
+          <p className="text-[11px] text-slate-500">
+            Quality is lowered, then the picture is scaled down, until it fits. Nothing larger than
+            the original is ever produced.
+          </p>
+        </div>
+
+        {zipAvailable && files.length > 1 && (
+          <label className="flex items-start gap-2 rounded-lg border border-slate-800 bg-slate-950/60 px-3 py-2 text-xs text-slate-300">
+            <input
+              type="checkbox"
+              checked={batchZip}
+              disabled={buffered}
+              onChange={(event) => setBatchZip(event.target.checked)}
+              className="mt-0.5 h-3.5 w-3.5 accent-indigo-500"
+            />
+            <span>
+              Pack the batch into one ZIP
+              <span className="mt-1 block text-[11px] text-slate-500">
+                Downloads every reduced picture as a single archive.
+              </span>
+            </span>
+          </label>
+        )}
+      </div>
+
+      <ActionRunButton
+        label="Reduce Picture Size"
+        processing={buffered}
+        disabled={files.length === 0}
+        onClick={() => void handleReduce()}
+      />
+
+      {reducing && progress.total > 0 && (
+        <div className="space-y-1.5" aria-live="polite">
+          <div className="flex justify-between text-xs text-slate-400">
+            <span className="truncate pr-3">
+              Reducing {progress.current} of {progress.total}: {progress.name}
+            </span>
+            <span>{Math.round((progress.current / progress.total) * 100)}%</span>
+          </div>
+          <div className="h-2 overflow-hidden rounded-full bg-slate-800">
+            <div
+              className="h-full bg-indigo-500 transition-[width] duration-150"
+              style={{ width: `${(progress.current / progress.total) * 100}%` }}
+            />
+          </div>
+        </div>
+      )}
+
+      {outcomes.length > 0 && (
+        <ul className="space-y-1.5">
+          {outcomes.map((outcome) => (
+            <li
+              key={outcome.sourceName}
+              className={`rounded-lg border px-3 py-2 text-xs ${
+                outcome.kind === 'error'
+                  ? 'border-red-500/40 bg-red-500/10 text-red-200'
+                  : 'border-slate-800 bg-slate-950/60 text-slate-300'
+              }`}
+            >
+              <div className="flex items-center justify-between gap-3">
+                <span className="truncate font-medium" title={outcome.sourceName}>
+                  {outcome.sourceName}
+                </span>
+                {outcome.kind === 'ok' && (
+                  <span className="shrink-0 font-semibold text-emerald-300">
+                    {formatBytes(outcome.result.originalBytes)} → {formatBytes(outcome.result.bytes)}
+                  </span>
+                )}
+              </div>
+              <p className="mt-1 text-[11px] text-slate-500">
+                {outcome.kind === 'ok'
+                  ? outcome.result.detail
+                  : outcome.message}
+              </p>
+            </li>
+          ))}
+        </ul>
+      )}
+
+      {runError && <p className="text-sm text-red-300">{runError}</p>}
+      {summary && <p className="text-sm text-emerald-300">{summary}</p>}
+    </div>
+  );
+}
+
+/* ------------------------------------------------------------------ */
 /* PdfTools container: tool grid + active configuration panel           */
 /* ------------------------------------------------------------------ */
 export const PdfTools: React.FC<PdfToolsProps> = ({
@@ -758,11 +1183,15 @@ export const PdfTools: React.FC<PdfToolsProps> = ({
     'merge-pdf': [],
     'convert-pdf-images': [],
     'images-to-pdf': [],
+    'reduce-image': [],
     'word-to-pdf': [],
     'edit-pdf': [],
   });
 
-  /** Trial gate shared by the client-side tools (Word→PDF, PDF Editor). */
+  /**
+   * Trial gate shared by the client-side tools (Word→PDF, PDF Editor,
+   * PDF→Images and Reduce Picture Size).
+   */
   const canStartAction = (): boolean => {
     if (isProUser || usageCount < MAX_FREE_USES) return true;
     onRequireUpgrade?.(FREE_TRIAL_LIMIT_MESSAGE);
@@ -874,10 +1303,21 @@ export const PdfTools: React.FC<PdfToolsProps> = ({
         {active === 'compress-pdf' && <CompressPanel {...panelProps('compress-pdf')} />}
         {active === 'merge-pdf' && <MergePanel {...panelProps('merge-pdf')} />}
         {active === 'convert-pdf-images' && (
-          <PdfToImagePanel {...panelProps('convert-pdf-images')} />
+          <PdfToImagePanel
+            {...panelProps('convert-pdf-images')}
+            canStartAction={canStartAction}
+            incrementUsage={incrementUsage}
+          />
         )}
         {active === 'images-to-pdf' && (
           <ImagesToPdfPanel {...panelProps('images-to-pdf')} />
+        )}
+        {active === 'reduce-image' && (
+          <ReduceImagePanel
+            {...panelProps('reduce-image')}
+            canStartAction={canStartAction}
+            incrementUsage={incrementUsage}
+          />
         )}
         {active === 'word-to-pdf' && (
           <WordToPdfPanel

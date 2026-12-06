@@ -139,11 +139,30 @@ export type CompressionPresetKey = 'printer' | 'ebook' | 'screen';
 export interface CompressPdfOptions {
   /** Raster scale for the page canvas (0.85 – 1.0 keeps text legible). */
   scale?: number;
+  /** Target raster resolution in DPI; overrides `scale`/`preset` when set. */
+  dpi?: number;
   /** JPEG quality in the 0–1 range (the UI sends its 10–90% slider / 100). */
   quality?: number;
-  /** Preset name from the UI; picks a scale when `scale` is not supplied. */
+  /** Preset name from the UI; picks a scale when neither DPI nor scale is set. */
   preset?: CompressionPresetKey;
   onProgress?: (current: number, total: number) => void;
+}
+
+export interface CompressPdfResult {
+  /** Bytes to save: either the re-encoded document or the untouched source. */
+  bytes: Uint8Array;
+  /**
+   * True when re-encoding could not beat the source size, so `bytes` is the
+   * original file. Callers must therefore never advertise a saving, and should
+   * save under the original name.
+   */
+  keptOriginal: boolean;
+  /** Size of the file that was handed in. */
+  originalBytes: number;
+  /** Size of the re-encoded document (larger than `originalBytes` when kept). */
+  outputBytes: number;
+  /** Number of pages that were rasterised. */
+  totalPages: number;
 }
 
 /** Raster scale per preset — smaller scale means a smaller output file. */
@@ -153,8 +172,33 @@ const PRESET_SCALE: Record<CompressionPresetKey, number> = {
   screen: 0.85,
 };
 
+/** PDF user space: one point is 1/72 inch, so 72 DPI renders a page 1:1. */
+const DPI_BASE = 72;
+
+/** Hard ceiling for the raster scale (4× ≈ 288 DPI) — protects memory. */
+const MAX_RASTER_SCALE = 4;
+
+/** Hard ceiling for a single page raster; bigger pages are scaled down. */
+const MAX_RASTER_PIXELS = 30_000_000;
+
 function clamp(value: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, value));
+}
+
+/**
+ * Selects the raster scale for a page: an explicit DPI wins over the preset, and
+ * any page whose raster would exceed `MAX_RASTER_PIXELS` is scaled back so a
+ * single huge page cannot exhaust the device's memory.
+ */
+function rasterScale(
+  dpi: number | undefined,
+  presetScale: number,
+  page: { width: number; height: number }
+): number {
+  const requested = clamp(dpi && dpi > 0 ? dpi / DPI_BASE : presetScale, 0.5, MAX_RASTER_SCALE);
+  const pixels = page.width * requested * page.height * requested;
+  if (pixels <= MAX_RASTER_PIXELS) return requested;
+  return requested * Math.sqrt(MAX_RASTER_PIXELS / pixels);
 }
 
 /**
@@ -162,18 +206,25 @@ function clamp(value: number, min: number, max: number): number {
  * document is rebuilt in pdf-lib from JPEG frames (instead of a passive
  * `pdfDoc.save()` pass-through, which could never shrink the file).
  *
- * Original page dimensions are preserved; `scale` only controls how much
- * raster detail survives, and the JPEG quality drives the byte size.
+ * Consequences the UI states up front: the output has no text layer (nothing is
+ * selectable or searchable any more) and no vector content — it is pictures of
+ * pages. Original page dimensions are preserved; `dpi`/`scale` only control how
+ * much raster detail survives, and the JPEG quality drives the byte size.
+ *
+ * The result is never bigger than the input: when the re-encode does not win,
+ * the original bytes are returned with `keptOriginal: true`.
  */
 export async function compressPdfToPdf(
   file: File,
   options: CompressPdfOptions = {}
-): Promise<Uint8Array> {
-  const { preset = 'ebook', onProgress } = options;
-  const scale = clamp(options.scale ?? PRESET_SCALE[preset], 0.5, 2);
+): Promise<CompressPdfResult> {
+  const { preset = 'ebook', dpi, onProgress } = options;
+  const presetScale = clamp(options.scale ?? PRESET_SCALE[preset], 0.5, MAX_RASTER_SCALE);
   const quality = clamp(options.quality ?? 0.55, 0.05, 0.95);
+  const sourceBytes = new Uint8Array(await file.arrayBuffer());
+  const originalBytes = sourceBytes.byteLength;
 
-  const loadingTask = loadPdfDocument(await file.arrayBuffer());
+  const loadingTask = loadPdfDocument(sourceBytes);
   let pdfDocument: pdfjsLib.PDFDocumentProxy | null = null;
   let canvas: HTMLCanvasElement | null = null;
 
@@ -189,7 +240,12 @@ export async function compressPdfToPdf(
       const page = await pdfDocument.getPage(pageNumber);
       // The PDF page keeps its own size; the raster is only downsampled.
       const baseViewport = page.getViewport({ scale: 1 });
-      const viewport = page.getViewport({ scale });
+      const viewport = page.getViewport({
+        scale: rasterScale(dpi, presetScale, {
+          width: baseViewport.width,
+          height: baseViewport.height,
+        }),
+      });
 
       canvas.width = Math.max(1, Math.ceil(viewport.width));
       canvas.height = Math.max(1, Math.ceil(viewport.height));
@@ -211,7 +267,28 @@ export async function compressPdfToPdf(
       });
       onProgress?.(pageNumber, total);
     }
-    return await output.save({ useObjectStreams: true });
+
+    const recompressed = await output.save({ useObjectStreams: true });
+    // Rasterising a text-heavy or already-optimised PDF can produce *more*
+    // bytes than the source. Returning the source keeps the tool's promise that
+    // compressing never grows a file.
+    if (recompressed.byteLength >= originalBytes) {
+      return {
+        bytes: sourceBytes,
+        keptOriginal: true,
+        originalBytes,
+        outputBytes: recompressed.byteLength,
+        totalPages: pdfDocument.numPages,
+      };
+    }
+
+    return {
+      bytes: recompressed,
+      keptOriginal: false,
+      originalBytes,
+      outputBytes: recompressed.byteLength,
+      totalPages: pdfDocument.numPages,
+    };
   } finally {
     if (pdfDocument) await pdfDocument.destroy().catch(() => undefined);
     await loadingTask.destroy().catch(() => undefined);

@@ -1,0 +1,51 @@
+# supabase/config.toml
+# Project-level config for the Supabase CLI.
+#
+# `project_id` is required by the CLI and is the public project reference (the
+# same value the frontend uses as its default SUPABASE_URL host). It is not a
+# secret. Secrets live in `supabase secrets`, never in this file.
+
+project_id = "nabxjubdxxqewrqocsbz"
+
+# Paddle calls this endpoint server-to-server: there is no Supabase user JWT to
+# verify, so JWT verification is disabled for this function *only*. The handler
+# authenticates every request itself with the Paddle-Signature HMAC.
+#
+# Do not deploy with `--no-verify-jwt`: that flag overrides this file and would
+# disable JWT checks for every function in the deploy command.
+[functions.paddle-webhook]
+enabled = true
+verify_jwt = false
+
+# Called from the browser by a signed-in user, so the default JWT verification
+# stays on. The handler additionally resolves the user from the Authorization
+# header before granting anything.
+[functions.redeem-code]
+enabled = true
+verify_jwt = true
+
+# Paystack calls this endpoint server-to-server (no Supabase JWT), so JWT
+# verification is disabled *only* here. The handler verifies every delivery with
+# the `x-paystack-signature` HMAC-SHA512 of the raw body before parsing it.
+[functions.paystack-webhook]
+enabled = true
+verify_jwt = false
+
+# Browser-called, signed-in only: the amount and plan come from the function's
+# own environment, never from the request.
+[functions.paystack-init]
+enabled = true
+verify_jwt = true
+
+# Browser-called after the Paystack redirect; re-reads the transaction from the
+# Paystack API with the secret key.
+[functions.paystack-verify]
+enabled = true
+verify_jwt = true
+
+# Browser-called; returns Paystack's hosted manage/cancel link for the caller's
+# own subscription.
+[functions.paystack-manage]
+enabled = true
+verify_jwt = true
+

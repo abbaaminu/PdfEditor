@@ -26,8 +26,11 @@ import { FREE_TRIAL_LIMIT_MESSAGE, MAX_FREE_USES, useAuthStore } from './store/a
 import { PDFDocument } from 'pdf-lib';
 import { subscribeToLaunchedFiles } from './lib/launchQueue';
 import type { LaunchedFile } from './lib/launchQueue';
+import { consumePaystackCallback } from './lib/paystack';
 import { compressPdfToPdf } from './lib/pdfRenderer';
 import type { CompressionPresetKey } from './lib/pdfRenderer';
+import { describeImagesToPdfLayout, imagesToPdf } from './lib/imagesToPdf';
+import type { ImagesToPdfOptions } from './lib/imagesToPdf';
 import { describeSavedFile, savePdf } from './utils/fileExport';
 import logo from '../../assets/icon.png';
 
@@ -60,17 +63,21 @@ async function mergePdfFiles(files: File[]): Promise<Uint8Array> {
   return output.save();
 }
 
-async function imagesToPdf(files: File[]): Promise<Uint8Array> {
-  const output = await PDFDocument.create();
-  for (const file of files) {
-    const bytes = new Uint8Array(await file.arrayBuffer());
-    const image = file.type === 'image/png' || file.name.toLowerCase().endsWith('.png')
-      ? await output.embedPng(bytes)
-      : await output.embedJpg(bytes);
-    const page = output.addPage([image.width, image.height]);
-    page.drawImage(image, { x: 0, y: 0, width: image.width, height: image.height });
-  }
-  return output.save();
+/**
+ * Normalises the “Images to PDF” panel options. Anything the panel does not send
+ * (an older build, a deep link) falls back to the panel's own defaults, so the
+ * generated document always matches what the controls advertise.
+ */
+function readImagesToPdfOptions(options: Record<string, unknown>): ImagesToPdfOptions {
+  const pageSize = options.pageSize;
+  const orientation = options.orientation;
+  const margin = options.margin;
+  return {
+    pageSize: pageSize === 'letter' || pageSize === 'fit' ? pageSize : 'a4',
+    orientation:
+      orientation === 'portrait' || orientation === 'landscape' ? orientation : 'auto',
+    margin: margin === 'none' || margin === 'large' ? margin : 'small',
+  };
 }
 
 export default function App() {
@@ -85,8 +92,16 @@ export default function App() {
 
 function Dashboard() {
   const toast = useToast();
-  const { isProUser, usageCount, remainingUses, incrementUsage, resetUsage, signOut } =
-    useAuthStore();
+  const {
+    user,
+    isProUser,
+    pollProStatus,
+    usageCount,
+    remainingUses,
+    incrementUsage,
+    resetUsage,
+    signOut,
+  } = useAuthStore();
   const [activeTab, setActiveTab] = useState<TabId>('pdf-tools');
   const [isUpgradeOpen, setIsUpgradeOpen] = useState(false);
   const [isDownloadOpen, setIsDownloadOpen] = useState(false);
@@ -106,6 +121,40 @@ function Dashboard() {
     []
   );
 
+  // Paystack sends the customer back to this page with `?reference=…` (and a
+  // duplicate `trxref`). The `paystack-verify` Edge Function re-reads the charge
+  // from Paystack; Pro itself is granted in Postgres, so all we do here is wait
+  // for the server to report it. The reference is stripped from the URL straight
+  // away so a reload cannot replay it.
+  const paystackReturnHandledRef = useRef(false);
+  useEffect(() => {
+    if (paystackReturnHandledRef.current) return;
+    paystackReturnHandledRef.current = true;
+
+    // Intentionally not cancelled on unmount: the verification has already been
+    // sent, and the toast (not component state) is what reports the outcome.
+    void (async () => {
+      const outcome = await consumePaystackCallback();
+      if (outcome.status === 'none') return;
+
+      if (outcome.status === 'failed') {
+        toast.error(outcome.message);
+        return;
+      }
+
+      const unlocked = await pollProStatus({ attempts: 8, delayMs: 1500 });
+      if (unlocked) {
+        toast.success('Welcome to Pro! Your Paystack subscription is active.');
+        return;
+      }
+      toast.success(
+        outcome.status === 'pending'
+          ? outcome.message
+          : 'Payment confirmed. Activating your Pro access — this can take a minute.'
+      );
+    })();
+  }, [pollProStatus, toast]);
+
   const openUpgradeModal = (message?: string) => {
     setUpgradeMessage(message);
     setIsUpgradeOpen(true);
@@ -123,7 +172,7 @@ function Dashboard() {
   };
 
   const executeTool = async (opId: ToolId, files: QueuedFile[], options: Record<string, unknown>) => {
-    if (opId === 'word-to-pdf' || opId === 'edit-pdf') {
+    if (opId === 'word-to-pdf' || opId === 'edit-pdf' || opId === 'reduce-image') {
       toast.error('This tool runs in your browser — open its panel and use its built-in action.');
       return;
     }
@@ -154,20 +203,42 @@ function Dashboard() {
       if (opId === 'merge-pdf') {
         savedMessages.push(describeSavedFile(await savePdf(await mergePdfFiles(sourceFiles), 'merged.pdf')));
       } else if (opId === 'images-to-pdf') {
-        savedMessages.push(describeSavedFile(await savePdf(await imagesToPdf(sourceFiles), 'images.pdf')));
+        const layout = readImagesToPdfOptions(options);
+        savedMessages.push(
+          `${describeSavedFile(await savePdf(await imagesToPdf(sourceFiles, layout), 'images.pdf'))} ` +
+            `${sourceFiles.length} picture${sourceFiles.length === 1 ? '' : 's'} on ` +
+            `${describeImagesToPdfLayout(layout)}.`
+        );
       } else if (opId === 'compress-pdf') {
         const presetInput = typeof options.preset === 'string' ? options.preset : '';
         const preset: CompressionPresetKey =
           presetInput === 'printer' || presetInput === 'screen' ? presetInput : 'ebook';
         const quality =
           typeof options.quality === 'number' ? options.quality / 100 : undefined;
+        const dpi =
+          typeof options.dpi === 'number' && Number.isFinite(options.dpi) && options.dpi > 0
+            ? options.dpi
+            : undefined;
+        const result = await compressPdfToPdf(sourceFiles[0], {
+          preset,
+          quality,
+          dpi,
+          onProgress: (current, total) =>
+            toast.processing(`Compressing page ${current} of ${total}…`, `${opId}:processing`),
+        });
+        // `compressPdfToPdf` hands back the untouched source whenever the
+        // re-encode would not have been smaller, so the user never receives a
+        // bigger file than the one they started with.
+        const compressedName = `${sourceFiles[0].name.replace(/\.pdf$/i, '')}-compressed.pdf`;
+        const saved = await savePdf(
+          result.bytes,
+          result.keptOriginal ? sourceFiles[0].name : compressedName
+        );
         savedMessages.push(
-          describeSavedFile(
-            await savePdf(
-              await compressPdfToPdf(sourceFiles[0], { preset, quality }),
-              `${sourceFiles[0].name.replace(/\.pdf$/i, '')}-compressed.pdf`
-            )
-          )
+          result.keptOriginal
+            ? `${describeSavedFile(saved)} This PDF is already smaller than a re-compressed ` +
+                'copy would be, so the original was kept.'
+            : describeSavedFile(saved)
         );
       } else if (opId === 'split-pdf') {
         const source = await PDFDocument.load(await sourceFiles[0].arrayBuffer());
@@ -329,7 +400,7 @@ function Dashboard() {
             )}
             {isProUser ? 'Pro Active' : 'Upgrade Pro'}
           </button>
-          {isProUser && (
+          {user && (
             <button
               type="button"
               onClick={() => void signOut()}

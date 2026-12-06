@@ -7,14 +7,12 @@ import type { Session, User } from '@supabase/supabase-js';
  * need it (UpgradeModal, gated tool cards…) stay decoupled from the provider.
  */
 
-export const PRO_STORAGE_KEY = 'pdfeditor.pro';
-/** Device entitlement granted by a successful guest checkout or promo code. */
-export const LOCAL_PRO_UNLOCKED_KEY = 'pro_unlocked';
-/**
- * Device entitlement written by every Pro unlock path (web checkout, desktop
- * hand-off, promo code / license key) and read back on the next launch.
- */
-export const LOCAL_PRO_ACCESS_KEY = 'has_pro_access';
+// The Pro entitlement is server-authoritative: `profiles.is_pro` is derived in
+// Postgres from the subscriptions (Paddle and Paystack, one row per provider) and
+// promo/licence grants, and is only ever read by the client. There is deliberately
+// no localStorage Pro flag any more — a device could otherwise grant itself Pro by
+// writing one key. Only the free-trial counter below is kept on the device,
+// because it is a limit, not an entitlement.
 
 /**
  * Per-device free-trial counter. Persisted in localStorage so the 3 free uses
@@ -42,14 +40,21 @@ export interface AuthStoreValue {
   isProLoading: boolean;
   /** True when a Supabase client could be initialized from env vars. */
   isSupabaseReady: boolean;
-  /** True when the user has a verified profile entitlement or local override. */
+  /** True only when the server reports an active entitlement (profiles.is_pro). */
   isProUser: boolean;
-  /** Optimistically flips Pro state and persists the local fallback flag. */
-  setProUser: (isPro: boolean) => void;
   /** Signs out of Supabase and resets the local entitlement state. */
   signOut: () => Promise<void>;
-  /** Re-checks the signed-in user's profiles.is_pro entitlement. */
-  refreshProStatus: () => Promise<boolean>;
+  /**
+   * Re-checks the signed-in user's profiles.is_pro entitlement. Pass `userId`
+   * immediately after signing in, while the provider has not yet picked up the
+   * new session.
+   */
+  refreshProStatus: (userId?: string) => Promise<boolean>;
+  /**
+   * Re-checks the entitlement repeatedly (used after checkout, where the Paddle
+   * webhook may land a few seconds after the browser callback).
+   */
+  pollProStatus: (options?: { attempts?: number; delayMs?: number }) => Promise<boolean>;
   /** Successful free-trial actions completed on this device (0..MAX_FREE_USES). */
   usageCount: number;
   /** Free-trial uses left before the gate locks the app (0 when exhausted). */
@@ -68,42 +73,6 @@ export function useAuthStore(): AuthStoreValue {
     throw new Error('useAuthStore must be used inside an <AuthProvider>.');
   }
   return context;
-}
-
-export function readStoredProStatus(): boolean {
-  try {
-    return (
-      localStorage.getItem(PRO_STORAGE_KEY) === 'true' ||
-      localStorage.getItem(LOCAL_PRO_UNLOCKED_KEY) === 'true' ||
-      localStorage.getItem(LOCAL_PRO_ACCESS_KEY) === 'true'
-    );
-  } catch {
-    return false;
-  }
-}
-
-export function hasLocalProOverride(): boolean {
-  try {
-    return localStorage.getItem(LOCAL_PRO_ACCESS_KEY) === 'true';
-  } catch {
-    return false;
-  }
-}
-
-export function persistProStatus(isPro: boolean): void {
-  try {
-    if (isPro) {
-      localStorage.setItem(PRO_STORAGE_KEY, 'true');
-      localStorage.setItem(LOCAL_PRO_UNLOCKED_KEY, 'true');
-      localStorage.setItem(LOCAL_PRO_ACCESS_KEY, 'true');
-    } else {
-      localStorage.removeItem(PRO_STORAGE_KEY);
-      localStorage.removeItem(LOCAL_PRO_UNLOCKED_KEY);
-      localStorage.removeItem(LOCAL_PRO_ACCESS_KEY);
-    }
-  } catch {
-    // localStorage may be unavailable (private mode / file:// restrictions).
-  }
 }
 
 export function readStoredUsageCount(): number {
